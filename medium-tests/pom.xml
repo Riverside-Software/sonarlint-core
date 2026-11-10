@@ -4,7 +4,7 @@
   <parent>
     <groupId>org.sonarsource.sonarlint.core</groupId>
     <artifactId>sonarlint-core-parent</artifactId>
-    <version>12.2.99001</version>
+    <version>12.3-SNAPSHOT</version>
   </parent>
   <artifactId>sonarlint-medium-tests</artifactId>
   <name>SonarLint Core - Medium Tests</name>
@@ -78,7 +78,7 @@
     <dependency>
       <groupId>org.codehaus.plexus</groupId>
       <artifactId>plexus-archiver</artifactId>
-      <version>4.14.0</version>
+      <version>4.15.0</version>
       <scope>test</scope>
     </dependency>
     <dependency>
@@ -160,7 +160,7 @@
                 <artifactItem>
                   <groupId>org.sonarsource.sonarlint.omnisharp</groupId>
                   <artifactId>sonarlint-omnisharp-plugin</artifactId>
-                  <version>1.48.0.102133</version>
+                  <version>1.49.0.102154</version>
                   <type>jar</type>
                 </artifactItem>
               </artifactItems>
@@ -181,7 +181,7 @@
                 <artifactItem>
                   <groupId>com.google.guava</groupId>
                   <artifactId>guava</artifactId>
-                  <version>10.0.1</version>
+                  <version>33.7.2-jre</version>
                   <outputDirectory>${project.build.directory}/lib</outputDirectory>
                   <destFileName>guava,with,comma.jar</destFileName>
                 </artifactItem>
