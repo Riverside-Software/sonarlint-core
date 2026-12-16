@@ -12,3 +12,16 @@ Copy the shape of an existing `package-info.java` in the same Maven module:
 - Annotate the package with `@ParametersAreNonnullByDefault`.
 - Import `javax.annotation.ParametersAreNonnullByDefault`.
 - Declare the new package.
+
+## Riverside fork
+
+This repository is Riverside Software's fork of SonarSource's sonarlint-core.
+
+- `upstream` = `git@github.com:SonarSource/sonarlint-core.git`
+- `origin` = `git@github.com:Riverside-Software/sonarlint-core.git`
+
+Each upstream release line gets its own `OpenEdge-<major>.<minor>` branch. That branch carries the Riverside changes and versions them as `<major>.<minor>.99001`.
+
+To merge a new upstream tag, use the `merge-upstream` skill (`/merge-upstream <tag>`).
+
+**Never push** unless explicitly asked.
