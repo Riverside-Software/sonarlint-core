@@ -22,7 +22,6 @@ package org.sonarsource.sonarlint.core.commons.storage;
 import io.sentry.IScope;
 import io.sentry.Sentry;
 import io.sentry.ScopeCallback;
-import io.sentry.logger.ILoggerApi;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -42,6 +41,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.sonarsource.sonarlint.core.commons.log.LogOutput;
 import org.sonarsource.sonarlint.core.commons.log.SonarLintLogTester;
@@ -54,6 +54,7 @@ import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.RETURNS_SELF;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -76,8 +77,6 @@ class SonarLintDatabaseExceptionTests {
   void setUp() {
     DatabaseExceptionReporter.clearRecentExceptions();
     sentryMock = mockStatic(Sentry.class);
-    ILoggerApi loggerApi = mock(ILoggerApi.class);
-    sentryMock.when(Sentry::logger).thenReturn(loggerApi);
   }
 
   @AfterEach
@@ -155,10 +154,17 @@ class SonarLintDatabaseExceptionTests {
     sentryMock.verify(() -> Sentry.captureException(any(Throwable.class), any(ScopeCallback.class)), never());
   }
 
-  @Test
-  void should_retry_transient_connection_contention_before_migrating(@TempDir Path storageRoot) throws SQLException {
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+    "90020 | Database may be already in use",
+    // Lock file races between processes, the reason is not translated
+    "8000  | Error opening database: \"Lock file recently modified\"",
+    "8000  | Error abriendo la base de datos: \"Another process was faster\"",
+    "8000  | Error opening database: \"Concurrent update\""
+  })
+  void should_retry_transient_connection_contention_before_migrating(int errorCode, String message, @TempDir Path storageRoot) throws SQLException {
     var pool = spy(JdbcConnectionPool.create("jdbc:h2:" + storageRoot.resolve("h2/sq-ide") + ";AUTO_SERVER=TRUE", "sa", ""));
-    var contention = new SQLException("Database is already in use", "90020", 90020);
+    var contention = new SQLException(message, String.valueOf(errorCode), errorCode);
     doThrow(contention).doThrow(contention).doCallRealMethod().when(pool).getConnection();
     try (var pools = mockStatic(JdbcConnectionPool.class)) {
       pools.when(() -> JdbcConnectionPool.create(anyString(), anyString(), anyString())).thenReturn(pool);
@@ -310,6 +316,100 @@ class SonarLintDatabaseExceptionTests {
       verify(connection).close();
       verify(pool).dispose();
       flyway.verifyNoInteractions();
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+    // The pooled connection was to a process that has exited
+    "90067 | Connection is broken: \"session closed\"",
+    "90121 | Database is already closed",
+    // Replacing that process races with other processes
+    "8000  | Error opening database: \"Lock file recently modified\""
+  })
+  void should_get_another_connection_when_the_process_serving_the_database_has_exited(int errorCode, String message, @TempDir Path storageRoot) throws SQLException {
+    var pool = spy(JdbcConnectionPool.create("jdbc:h2:" + storageRoot.resolve("h2/sq-ide") + ";AUTO_SERVER=TRUE", "sa", ""));
+    try (var pools = mockStatic(JdbcConnectionPool.class)) {
+      pools.when(() -> JdbcConnectionPool.create(anyString(), anyString(), anyString())).thenReturn(pool);
+      db = new SonarLintDatabase(storageRoot);
+      doThrow(new SQLException(message, "08006", errorCode)).doCallRealMethod().when(pool).getConnection();
+
+      assertThat(db.dsl().fetch("SELECT connection_id FROM AI_CODEFIX_SETTINGS")).isEmpty();
+
+      sentryMock.verify(() -> Sentry.captureException(any(Throwable.class), any(ScopeCallback.class)), never());
+    }
+  }
+
+  @Test
+  void should_not_retry_a_lost_connection_at_startup(@TempDir Path storageRoot) throws SQLException {
+    var pool = mock(JdbcConnectionPool.class);
+    var lost = new SQLException("Connection is broken", "08006", ErrorCode.CONNECTION_BROKEN_1);
+    when(pool.getConnection()).thenThrow(lost);
+    when(pool.getMaxConnections()).thenReturn(10);
+    try (var pools = mockStatic(JdbcConnectionPool.class); var flyway = mockStatic(Flyway.class)) {
+      pools.when(() -> JdbcConnectionPool.create(anyString(), anyString(), anyString())).thenReturn(pool);
+
+      assertThatThrownBy(() -> new SonarLintDatabase(storageRoot)).hasCause(lost);
+
+      verify(pool).getConnection();
+      verify(pool).dispose();
+      flyway.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  void should_fail_after_every_pooled_connection_was_lost(@TempDir Path storageRoot) throws SQLException {
+    var pool = spy(JdbcConnectionPool.create("jdbc:h2:" + storageRoot.resolve("h2/sq-ide") + ";AUTO_SERVER=TRUE", "sa", ""));
+    try (var pools = mockStatic(JdbcConnectionPool.class)) {
+      pools.when(() -> JdbcConnectionPool.create(anyString(), anyString(), anyString())).thenReturn(pool);
+      db = new SonarLintDatabase(storageRoot);
+      var lost = new SQLException("Connection is broken", "08006", ErrorCode.CONNECTION_BROKEN_1);
+      var lostAgain = new SQLException("Connection is broken", "08006", ErrorCode.CONNECTION_BROKEN_1);
+      doThrow(lost).doThrow(lostAgain).when(pool).getConnection();
+      clearInvocations(pool);
+
+      assertThatThrownBy(() -> db.dsl().fetch("SELECT connection_id FROM AI_CODEFIX_SETTINGS")).hasCause(lostAgain);
+
+      assertThat(lostAgain.getSuppressed()).containsExactly(lost);
+      // The first attempt, then one per connection that the pool can discard, then the last one
+      verify(pool, times(pool.getMaxConnections() + 2)).getConnection();
+    }
+  }
+
+  @Test
+  void should_not_reconnect_after_other_connection_failures(@TempDir Path storageRoot) throws SQLException {
+    var pool = spy(JdbcConnectionPool.create("jdbc:h2:" + storageRoot.resolve("h2/sq-ide") + ";AUTO_SERVER=TRUE", "sa", ""));
+    try (var pools = mockStatic(JdbcConnectionPool.class)) {
+      pools.when(() -> JdbcConnectionPool.create(anyString(), anyString(), anyString())).thenReturn(pool);
+      db = new SonarLintDatabase(storageRoot);
+      var failure = new SQLException("Authentication failed", "28000", 28000);
+      doThrow(failure).when(pool).getConnection();
+      clearInvocations(pool);
+
+      assertThatThrownBy(() -> db.dsl().fetch("SELECT connection_id FROM AI_CODEFIX_SETTINGS")).hasCause(failure);
+
+      verify(pool).getConnection();
+    }
+  }
+
+  @Test
+  void should_stop_reconnecting_and_restore_interrupt_when_interrupted(@TempDir Path storageRoot) throws SQLException {
+    var pool = spy(JdbcConnectionPool.create("jdbc:h2:" + storageRoot.resolve("h2/sq-ide") + ";AUTO_SERVER=TRUE", "sa", ""));
+    try (var pools = mockStatic(JdbcConnectionPool.class)) {
+      pools.when(() -> JdbcConnectionPool.create(anyString(), anyString(), anyString())).thenReturn(pool);
+      db = new SonarLintDatabase(storageRoot);
+      var lost = new SQLException("Connection is broken", "08006", ErrorCode.CONNECTION_BROKEN_1);
+      doThrow(lost).doCallRealMethod().when(pool).getConnection();
+      clearInvocations(pool);
+      Thread.currentThread().interrupt();
+
+      assertThatThrownBy(() -> db.dsl().fetch("SELECT connection_id FROM AI_CODEFIX_SETTINGS")).hasCause(lost);
+
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+      assertThat(lost.getSuppressed()).singleElement().isInstanceOf(InterruptedException.class);
+      verify(pool).getConnection();
+    } finally {
+      Thread.interrupted();
     }
   }
 

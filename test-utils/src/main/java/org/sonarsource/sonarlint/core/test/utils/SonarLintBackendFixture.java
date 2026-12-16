@@ -28,6 +28,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -42,6 +43,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 import javax.annotation.CheckForNull;
 import javax.annotation.Nullable;
 import org.sonarsource.sonarlint.core.rpc.client.ConfigScopeNotFoundException;
@@ -151,6 +153,8 @@ public class SonarLintBackendFixture {
     private final Set<String> disabledPluginKeysForAnalysis = new HashSet<>();
     private final Set<BackendCapability> backendCapabilities = EnumSet.noneOf(BackendCapability.class);
     private Path customStorageRoot;
+    @Nullable
+    private Path storageSnapshot;
     private Path customUserHome;
     private String userAgent = USER_AGENT_FOR_TESTS;
     private String clientName = "SonarLint Backend Fixture";
@@ -159,19 +163,7 @@ public class SonarLintBackendFixture {
     private final List<StorageFixture.StorageBuilder> serverStorages = new ArrayList<>();
     private boolean isFocusOnNewCode;
 
-    @Nullable
-    private String euRegionUri;
-    @Nullable
-    private String euRegionApiUri;
-    @Nullable
-    private URI euRegionWebSocketUri;
-
-    @Nullable
-    private String usRegionUri;
-    @Nullable
-    private String usRegionApiUri;
-    @Nullable
-    private URI usRegionWebSocketUri;
+    private final Map<SonarCloudRegion, RegionUris> regionUrisByRegion = new EnumMap<>(SonarCloudRegion.class);
 
     private Duration responseTimeout;
     private Path keyStorePath;
@@ -247,33 +239,44 @@ public class SonarLintBackendFixture {
       return this;
     }
 
-    public SonarLintBackendBuilder withSonarQubeCloudEuRegionUri(String euRegionUri) {
-      this.euRegionUri = euRegionUri;
-      return this;
+    public SonarLintBackendBuilder withSonarQubeCloudEuRegionUri(String uri) {
+      return updateRegionUris(SonarCloudRegion.EU, uris -> uris.withUri(uri));
     }
 
-    public SonarLintBackendBuilder withSonarQubeCloudEuRegionApiUri(String euRegionApiUri) {
-      this.euRegionApiUri = euRegionApiUri;
-      return this;
+    public SonarLintBackendBuilder withSonarQubeCloudEuRegionApiUri(String apiUri) {
+      return updateRegionUris(SonarCloudRegion.EU, uris -> uris.withApiUri(apiUri));
     }
 
-    public SonarLintBackendBuilder withSonarQubeCloudEuRegionWebSocketUri(URI euRegionWebSocketUri) {
-      this.euRegionWebSocketUri = euRegionWebSocketUri;
-      return this;
+    public SonarLintBackendBuilder withSonarQubeCloudEuRegionWebSocketUri(URI webSocketUri) {
+      return updateRegionUris(SonarCloudRegion.EU, uris -> uris.withWebSocketUri(webSocketUri));
     }
 
-    public SonarLintBackendBuilder withSonarQubeCloudUsRegionUri(String usRegionUri) {
-      this.usRegionUri = usRegionUri;
-      return this;
+    public SonarLintBackendBuilder withSonarQubeCloudUsRegionUri(String uri) {
+      return updateRegionUris(SonarCloudRegion.US, uris -> uris.withUri(uri));
     }
 
-    public SonarLintBackendBuilder withSonarQubeCloudUsRegionApiUri(String usRegionApiUri) {
-      this.usRegionApiUri = usRegionApiUri;
-      return this;
+    public SonarLintBackendBuilder withSonarQubeCloudUsRegionApiUri(String apiUri) {
+      return updateRegionUris(SonarCloudRegion.US, uris -> uris.withApiUri(apiUri));
     }
 
-    public SonarLintBackendBuilder withSonarQubeCloudUsRegionWebSocketUri(URI usRegionWebSocketUri) {
-      this.usRegionWebSocketUri = usRegionWebSocketUri;
+    public SonarLintBackendBuilder withSonarQubeCloudUsRegionWebSocketUri(URI webSocketUri) {
+      return updateRegionUris(SonarCloudRegion.US, uris -> uris.withWebSocketUri(webSocketUri));
+    }
+
+    public SonarLintBackendBuilder withSonarQubeCloudAuRegionUri(String uri) {
+      return updateRegionUris(SonarCloudRegion.AU, uris -> uris.withUri(uri));
+    }
+
+    public SonarLintBackendBuilder withSonarQubeCloudAuRegionApiUri(String apiUri) {
+      return updateRegionUris(SonarCloudRegion.AU, uris -> uris.withApiUri(apiUri));
+    }
+
+    public SonarLintBackendBuilder withSonarQubeCloudAuRegionWebSocketUri(URI webSocketUri) {
+      return updateRegionUris(SonarCloudRegion.AU, uris -> uris.withWebSocketUri(webSocketUri));
+    }
+
+    private SonarLintBackendBuilder updateRegionUris(SonarCloudRegion region, UnaryOperator<RegionUris> update) {
+      regionUrisByRegion.put(region, update.apply(regionUrisByRegion.getOrDefault(region, RegionUris.EMPTY)));
       return this;
     }
 
@@ -419,6 +422,15 @@ public class SonarLintBackendFixture {
       return this;
     }
 
+    /**
+     * Start the backend on a copy of a storage snapshot (a folder containing an {@code h2} subfolder), e.g. one written by a previous release.
+     * The database is handed to the backend untouched: no test migration runs before startup, so it cannot be combined with storage builders that populate the database.
+     */
+    public SonarLintBackendBuilder withStorageSnapshot(Path snapshotDirectory) {
+      this.storageSnapshot = snapshotDirectory;
+      return this;
+    }
+
     public SonarLintBackendBuilder withUserHome(Path userHome) {
       this.customUserHome = userHome;
       return this;
@@ -518,24 +530,28 @@ public class SonarLintBackendFixture {
       var storageParentPath = customStorageRoot == null ? tempDirectory("storage") : customStorageRoot.getParent();
       var storageRoot = storageParentPath.resolve("storage");
       try {
-        var database = new TestDatabase(storageRoot);
-        serverStorages.forEach(storage -> storage.populate(storageParentPath, database));
-        if (!configurationScopeStorages.isEmpty()) {
-          configurationScopeStorages.forEach(storage -> storage.populate(database));
+        if (storageSnapshot != null) {
+          copyStorageSnapshot(storageSnapshot, storageRoot);
+        } else {
+          var database = new TestDatabase(storageRoot);
+          serverStorages.forEach(storage -> storage.populate(storageParentPath, database));
+          if (!configurationScopeStorages.isEmpty()) {
+            configurationScopeStorages.forEach(storage -> storage.populate(database));
+          }
+          database.shutdown();
         }
-        database.shutdown();
         var sonarLintBackend = new SonarLintTestRpcServer(client);
         beforeInitializeCallbacks.forEach(callback -> callback.accept(sonarLintBackend));
         var telemetryInitDto = new TelemetryClientConstantAttributesDto(productKey, productKey,
           "1.2.3", "4.5.6", emptyMap());
         var clientInfo = new ClientConstantInfoDto(clientName, userAgent);
 
-        // If more regions are added in the future, extend this by adding a new entry set and add the fields / methods above!
-        var sonarCloudAlternativeEnvironment = new SonarCloudAlternativeEnvironmentDto(Map.of(
-          SonarCloudRegion.EU,
-          new SonarQubeCloudRegionDto(createUriFromString(euRegionUri), createUriFromString(euRegionApiUri), euRegionWebSocketUri),
-          SonarCloudRegion.US,
-          new SonarQubeCloudRegionDto(createUriFromString(usRegionUri), createUriFromString(usRegionApiUri), usRegionWebSocketUri)));
+        var alternativeRegions = new EnumMap<SonarCloudRegion, SonarQubeCloudRegionDto>(SonarCloudRegion.class);
+        for (var region : SonarCloudRegion.values()) {
+          var uris = regionUrisByRegion.getOrDefault(region, RegionUris.EMPTY);
+          alternativeRegions.put(region, new SonarQubeCloudRegionDto(createUriFromString(uris.uri()), createUriFromString(uris.apiUri()), uris.webSocketUri()));
+        }
+        var sonarCloudAlternativeEnvironment = new SonarCloudAlternativeEnvironmentDto(Map.copyOf(alternativeRegions));
 
         var sslConfiguration = new SslConfigurationDto(null, null, null, keyStorePath, keyStorePassword, keyStoreType);
         var httpConfiguration = new HttpConfigurationDto(sslConfiguration, null, null, null, responseTimeout);
@@ -554,6 +570,33 @@ public class SonarLintBackendFixture {
         return sonarLintBackend;
       } catch (Exception e) {
         throw new IllegalStateException("Cannot initialize the backend", e);
+      }
+    }
+
+    private void copyStorageSnapshot(Path snapshotDirectory, Path storageRoot) throws IOException {
+      if (!serverStorages.isEmpty() || !configurationScopeStorages.isEmpty()) {
+        throw new IllegalStateException("A storage snapshot cannot be combined with storage builders, as populating them would migrate the snapshot before the backend starts");
+      }
+      var snapshotH2 = snapshotDirectory.resolve("h2");
+      if (!Files.isDirectory(snapshotH2)) {
+        throw new IllegalArgumentException("No 'h2' folder in storage snapshot " + snapshotDirectory);
+      }
+      org.apache.commons.io.FileUtils.copyDirectory(snapshotH2.toFile(), storageRoot.resolve("h2").toFile());
+    }
+
+    private record RegionUris(@Nullable String uri, @Nullable String apiUri, @Nullable URI webSocketUri) {
+      private static final RegionUris EMPTY = new RegionUris(null, null, null);
+
+      private RegionUris withUri(String uri) {
+        return new RegionUris(uri, apiUri, webSocketUri);
+      }
+
+      private RegionUris withApiUri(String apiUri) {
+        return new RegionUris(uri, apiUri, webSocketUri);
+      }
+
+      private RegionUris withWebSocketUri(URI webSocketUri) {
+        return new RegionUris(uri, apiUri, webSocketUri);
       }
     }
 

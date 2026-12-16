@@ -1,6 +1,14 @@
+# 12.4
+
+## New features
+
+* Add `bindingSourcesObserved` to `org.sonarsource.sonarlint.core.rpc.protocol.backend.telemetry.TelemetryRpcService`, with `BindingSourcesObservedParams`, `ObservedBindingSourceDto` and `BindingSource` (`IDE_SETTINGS`, `SONAR_CONFIG`) in `org.sonarsource.sonarlint.core.rpc.protocol.client.telemetry`. Call it once per IDE session with the bound sources of the roots present at startup, each with its `declarationRoot`: the root for IDE settings, the directory of the file for a `.sonar-config.json`. Emitted to Gessie as one `Analytics.Editor.IdeBindingSourceObserved` event per distinct source and root when `GESSIE_TELEMETRY` is declared and telemetry is enabled.
+
 # 12.1
 
 ## New features
+
+* Add `AU` to `org.sonarsource.sonarlint.core.rpc.protocol.common.SonarCloudRegion` for the SonarQube Cloud Australia region (`https://sonarqube.au`). `AU` is the last value, after `EU` and `US`. It can now appear wherever the protocol carries a region, for example `SonarCloudConnectionConfigurationDto`, `TransientSonarCloudConnectionDto`, `SonarCloudConnectionSuggestionDto` and the map of `SonarCloudAlternativeEnvironmentDto`. Clients that map a region to a URL, a label or a stored value must handle the new value.
 
 * Add `uninstallCli()` to `AiAgentRpcService` and `uninstallAvailable` to `SonarQubeCliState` (the existing constructor defaults to `false`). For the selected official per-user CLI, run `system reset --force`, then delete `~/.local/share/sonarqube-cli` or `%LOCALAPPDATA%/sonarqube-cli` after exit zero, including warnings. Custom installations are unavailable. PATH configuration is unchanged. The response contains `status` (`UNINSTALLED`, `NOT_AVAILABLE`, `FAILED`), stdout, stderr, and an optional message. Clients must confirm the shared CLI removal and display reset output.
 

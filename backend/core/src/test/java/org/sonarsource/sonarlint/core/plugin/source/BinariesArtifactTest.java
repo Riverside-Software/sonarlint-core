@@ -57,8 +57,8 @@ class BinariesArtifactTest {
 
   @Test
   void should_return_versions_from_properties() {
-    assertThat(BinariesArtifact.CFAMILY_PLUGIN.version()).isEqualTo("6.85.0.102562");
-    assertThat(BinariesArtifact.CSHARP_OSS.version()).isEqualTo("10.35.0.4138");
+    assertThat(BinariesArtifact.CFAMILY_PLUGIN.version()).isEqualTo("6.86.0.113840");
+    assertThat(BinariesArtifact.CSHARP_OSS.version()).isEqualTo("10.36.0.15337");
   }
 
   @Test
@@ -93,9 +93,9 @@ class BinariesArtifactTest {
 
   @Test
   void should_return_omnisharp_version_from_properties() {
-    assertThat(BinariesArtifact.OMNISHARP_MONO.version()).isEqualTo("1.39.15.1-sonar");
-    assertThat(BinariesArtifact.OMNISHARP_NET472.version()).isEqualTo("1.39.15.1-sonar");
-    assertThat(BinariesArtifact.OMNISHARP_NET6.version()).isEqualTo("1.39.15.1-sonar");
+    assertThat(BinariesArtifact.OMNISHARP_MONO.version()).isEqualTo("1.39.15.2-sonar");
+    assertThat(BinariesArtifact.OMNISHARP_NET472.version()).isEqualTo("1.39.15.2-sonar");
+    assertThat(BinariesArtifact.OMNISHARP_NET6.version()).isEqualTo("1.39.15.2-sonar");
   }
 
   @Test

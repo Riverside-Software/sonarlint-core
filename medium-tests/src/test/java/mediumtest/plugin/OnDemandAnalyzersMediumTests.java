@@ -19,61 +19,33 @@
  */
 package mediumtest.plugin;
 
-import mockwebserver3.MockResponse;
-import mockwebserver3.MockWebServer;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.sonarsource.sonarlint.core.plugin.source.binaries.BinariesArtifact;
 import org.sonarsource.sonarlint.core.rpc.protocol.backend.initialize.BackendCapability;
 import org.sonarsource.sonarlint.core.rpc.protocol.backend.plugin.GetPluginStatusesParams;
 import org.sonarsource.sonarlint.core.rpc.protocol.backend.plugin.PluginStateDto;
+import org.sonarsource.sonarlint.core.rpc.protocol.client.log.LogLevel;
+import org.sonarsource.sonarlint.core.rpc.protocol.client.log.LogParams;
 import org.sonarsource.sonarlint.core.rpc.protocol.common.Language;
+import org.sonarsource.sonarlint.core.test.utils.SonarLintBackendFixture.FakeSonarLintRpcClient;
 import org.sonarsource.sonarlint.core.test.utils.junit5.SonarLintTest;
 import org.sonarsource.sonarlint.core.test.utils.junit5.SonarLintTestHarness;
-import uk.org.webcompere.systemstubs.jupiter.SystemStub;
-import uk.org.webcompere.systemstubs.jupiter.SystemStubsExtension;
-import uk.org.webcompere.systemstubs.properties.SystemProperties;
+import org.sonarsource.sonarlint.core.test.utils.server.BinariesServerFixture.BinariesServer;
 import utils.TestPlugin;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
-@ExtendWith(SystemStubsExtension.class)
 class OnDemandAnalyzersMediumTests {
 
-  @SystemStub
-  SystemProperties systemProperties;
-
-  private MockWebServer mockWebServer;
-
-  @BeforeEach
-  void setUp() throws Exception {
-    mockWebServer = new MockWebServer();
-    mockWebServer.start();
-  }
-
-  @AfterEach
-  void tearDown() {
-    mockWebServer.close();
-  }
-
   @SonarLintTest
-  void should_download_and_cache_cfamily_in_standalone_mode(SonarLintTestHarness harness) throws Exception {
-    byte[] dummyJarBody;
-    try (var is = OnDemandAnalyzersMediumTests.class.getResourceAsStream("/ondemand/sonar-cpp-plugin-test.jar")) {
-      assertThat(is).as("Test resource /ondemand/sonar-cpp-plugin-test.jar must be on the classpath").isNotNull();
-      dummyJarBody = is.readAllBytes();
-    }
-    for (int i = 0; i < 5; i++) {
-      var b = new okio.Buffer();
-      b.write(dummyJarBody);
-      mockWebServer.enqueue(new mockwebserver3.MockResponse.Builder().body(b).code(200).build());
-    }
-
-    var serverUrl = mockWebServer.url("").toString().replaceAll("/$", "");
-    systemProperties.set(BinariesArtifact.PROPERTY_URL_PATTERN, serverUrl);
+  void should_download_and_cache_cfamily_in_standalone_mode(SonarLintTestHarness harness) {
+    harness.fakeBinariesServerBuilder()
+      .withArtifactFromResource(BinariesArtifact.CFAMILY_PLUGIN, "fake-cpp-plugin.jar")
+      .start();
 
     var client = harness.newFakeClient().build();
     var backend = harness.newBackend()
@@ -88,24 +60,51 @@ class OnDemandAnalyzersMediumTests {
     });
   }
 
-  @SonarLintTest
-  void failed_cfamily_download_should_not_trigger_infinite_reload_loop(SonarLintTestHarness harness) {
-    for (int i = 0; i < 20; i++) {
-      mockWebServer.enqueue(new MockResponse.Builder().code(500).build());
-    }
-    var serverUrl = mockWebServer.url("").toString().replaceAll("/$", "");
-    systemProperties.set(BinariesArtifact.PROPERTY_URL_PATTERN, serverUrl);
+  @ParameterizedTest(name = "failed cfamily download with HTTP {0} should not trigger infinite reload loop")
+  @ValueSource(ints = {500, 503, 404})
+  @ExtendWith(SonarLintTestHarness.class)
+  void failed_cfamily_download_should_not_trigger_infinite_reload_loop(int status, SonarLintTestHarness harness) {
+    var binariesServer = harness.fakeBinariesServerBuilder()
+      .withArtifact(BinariesArtifact.CFAMILY_PLUGIN, status)
+      .start();
+    var client = harness.newFakeClient().build();
 
     harness.newBackend()
       .withEnabledLanguageInStandaloneMode(Language.CPP)
       .withUnboundConfigScope("scopeId")
-      .start(harness.newFakeClient().build());
+      .start(client);
 
-    await().atMost(10, SECONDS).until(() -> mockWebServer.getRequestCount() >= 1);
+    assertDownloadFailedAndLoggedError(client, binariesServer, 1, "Failed to download plugin: HTTP " + status);
+  }
 
-    var requestCountAfterFirstAttempt = mockWebServer.getRequestCount();
-    await().during(2, SECONDS).atMost(5, SECONDS)
-      .until(() -> mockWebServer.getRequestCount() == requestCountAfterFirstAttempt);
+  @SonarLintTest
+  void should_log_error_after_http_retries_when_connection_is_reset(SonarLintTestHarness harness) {
+    var binariesServer = harness.fakeBinariesServerBuilder()
+      .withConnectionReset(BinariesArtifact.CFAMILY_PLUGIN)
+      .start();
+    var client = harness.newFakeClient().build();
+
+    harness.newBackend()
+      .withEnabledLanguageInStandaloneMode(Language.CPP)
+      .withUnboundConfigScope("scopeId")
+      .start(client);
+
+    assertDownloadFailedAndLoggedError(client, binariesServer, 3, "Connection reset");
+  }
+
+  @SonarLintTest
+  void should_log_error_and_not_retry_download_when_artifact_fails_signature_check(SonarLintTestHarness harness) {
+    var binariesServer = harness.fakeBinariesServerBuilder()
+      .withArtifact(BinariesArtifact.CFAMILY_PLUGIN, new byte[0])
+      .start();
+    var client = harness.newFakeClient().build();
+
+    harness.newBackend()
+      .withEnabledLanguageInStandaloneMode(Language.CPP)
+      .withUnboundConfigScope("scopeId")
+      .start(client);
+
+    assertDownloadFailedAndLoggedError(client, binariesServer, 1, "Signature verification failed for cpp");
   }
 
   @SonarLintTest
@@ -134,6 +133,21 @@ class OnDemandAnalyzersMediumTests {
       assertThat(javaStatusOpt).isPresent();
       assertThat(javaStatusOpt.get().getState()).isEqualTo(PluginStateDto.SYNCED);
     });
+  }
+
+  private static void assertDownloadFailedAndLoggedError(FakeSonarLintRpcClient client, BinariesServer binariesServer, int expectedRequestCount, String expectedCause) {
+    await().atMost(10, SECONDS).until(() -> binariesServer.requestCount(BinariesArtifact.CFAMILY_PLUGIN) >= expectedRequestCount);
+    await().during(2, SECONDS).atMost(5, SECONDS)
+      .until(() -> binariesServer.requestCount(BinariesArtifact.CFAMILY_PLUGIN) == expectedRequestCount);
+
+    await().atMost(5, SECONDS).untilAsserted(() -> assertThat(client.getLogs()).anySatisfy(log -> assertDownloadFailureLog(log, expectedCause)));
+  }
+
+  private static void assertDownloadFailureLog(LogParams log, String expectedCause) {
+    assertThat(log)
+      .extracting(LogParams::getLevel, LogParams::getMessage)
+      .containsExactly(LogLevel.ERROR, "Failed to download artifact with key cpp");
+    assertThat(log.getStackTrace()).contains(expectedCause);
   }
 
 }

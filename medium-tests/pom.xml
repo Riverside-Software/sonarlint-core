@@ -4,7 +4,7 @@
   <parent>
     <groupId>org.sonarsource.sonarlint.core</groupId>
     <artifactId>sonarlint-core-parent</artifactId>
-    <version>12.3.99001</version>
+    <version>12.4-SNAPSHOT</version>
   </parent>
   <artifactId>sonarlint-medium-tests</artifactId>
   <name>SonarLint Core - Medium Tests</name>
@@ -157,12 +157,6 @@
                   <version>3.4.0.8957</version>
                   <type>jar</type>
                 </artifactItem>
-                <artifactItem>
-                  <groupId>org.sonarsource.sonarlint.omnisharp</groupId>
-                  <artifactId>sonarlint-omnisharp-plugin</artifactId>
-                  <version>1.49.0.102154</version>
-                  <type>jar</type>
-                </artifactItem>
               </artifactItems>
               <outputDirectory>${project.build.directory}/plugins</outputDirectory>
               <overWriteReleases>false</overWriteReleases>
@@ -181,7 +175,7 @@
                 <artifactItem>
                   <groupId>com.google.guava</groupId>
                   <artifactId>guava</artifactId>
-                  <version>33.7.2-jre</version>
+                  <version>33.8.0-jre</version>
                   <outputDirectory>${project.build.directory}/lib</outputDirectory>
                   <destFileName>guava,with,comma.jar</destFileName>
                 </artifactItem>
@@ -191,19 +185,21 @@
         </executions>
       </plugin>
       <plugin>
-        <groupId>com.googlecode.maven-download-plugin</groupId>
-        <artifactId>download-maven-plugin</artifactId>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>exec-maven-plugin</artifactId>
         <executions>
           <execution>
-            <id>download-cfamily-plugin-jar</id>
+            <id>generate-signed-cfamily-plugin</id>
             <phase>generate-test-resources</phase>
             <goals>
-              <goal>wget</goal>
+              <goal>java</goal>
             </goals>
             <configuration>
-              <url>https://binaries.sonarsource.com/CommercialDistribution/sonar-cfamily-plugin/sonar-cfamily-plugin-${cfamily.version}.jar</url>
-              <outputDirectory>${project.build.testOutputDirectory}/ondemand</outputDirectory>
-              <outputFileName>sonar-cpp-plugin-test.jar</outputFileName>
+              <mainClass>org.sonarsource.sonarlint.core.test.utils.plugins.SignedCfamilyPluginGenerator</mainClass>
+              <classpathScope>test</classpathScope>
+              <arguments>
+                <argument>${project.build.testOutputDirectory}</argument>
+              </arguments>
             </configuration>
           </execution>
         </executions>
