@@ -21,6 +21,7 @@ package org.sonarsource.sonarlint.core.plugin.source.server;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -39,6 +40,7 @@ import org.sonarsource.sonarlint.core.plugin.source.ArtifactSource;
 import org.sonarsource.sonarlint.core.plugin.source.ArtifactState;
 import org.sonarsource.sonarlint.core.plugin.source.AvailableArtifact;
 import org.sonarsource.sonarlint.core.plugin.source.LoadResult;
+import org.sonarsource.sonarlint.core.plugin.source.PendingDownload;
 import org.sonarsource.sonarlint.core.plugin.source.ResolvedArtifact;
 import org.sonarsource.sonarlint.core.serverapi.plugins.ServerPlugin;
 import org.sonarsource.sonarlint.core.serverconnection.StoredPlugin;
@@ -66,7 +68,7 @@ import org.sonarsource.sonarlint.core.storage.StorageService;
  * </ul>
  *
  * <p>{@link #load} resolves a plugin: it returns the stored artifact when already on disk with a
- * matching hash, or schedules a background download (returning
+ * matching hash, or plans a background download (returning
  * {@link ArtifactState#DOWNLOADING}). It does <em>not</em> apply the skip-list check — that is
  * the responsibility of the loading strategy that owns this source.</p>
  */
@@ -145,55 +147,90 @@ public class ServerPluginSource implements ArtifactSource {
   public LoadResult load(Set<String> artifactKeys) {
     var storedPlugins = loadStoredPlugins();
     var resolved = new HashMap<String, ResolvedArtifact>();
+    var pendingDownloads = new ArrayList<PendingDownload>();
     var serverAccessible = false;
     List<ServerPlugin> expectedServerPlugins = List.of();
     try {
-      var serverPluginsByKey = serverPluginsCache.getPlugins(connectionId).orElse(List.of())
-        .stream().collect(Collectors.toMap(ServerPlugin::getKey, Function.identity()));
-      serverAccessible = true;
-      for (var key : artifactKeys) {
-        var serverPlugin = serverPluginsByKey.get(key);
-        if (serverPlugin != null) {
-          resolved.put(key, resolveFromStorageOrSchedule(serverPlugin, storedPlugins, key));
-        } else {
-          findStoredPlugin(key, storedPlugins).map(s -> toResolvedArtifact(s.getJarPath()))
-            .ifPresent(r -> resolved.put(key, r));
-        }
+      var fetchedPlugins = serverPluginsCache.getPlugins(connectionId);
+      if (fetchedPlugins.isEmpty()) {
+        // No active client. An empty list from the server is a real answer and still cleans up below.
+        resolveFromStorage(artifactKeys, storedPlugins, resolved);
+      } else {
+        serverAccessible = true;
+        expectedServerPlugins = resolveFromServer(artifactKeys, fetchedPlugins.get(), storedPlugins, resolved, pendingDownloads);
       }
-      expectedServerPlugins = artifactKeys.stream()
-        .filter(serverPluginsByKey::containsKey)
-        .map(key -> {
-          var serverPlugin = serverPluginsByKey.get(key);
-          // If the stored file already has the correct hash but a different filename (e.g. in tests),
-          // use the stored filename so cleanUpUnknownPlugins does not delete it.
-          return findStoredPlugin(key, storedPlugins)
-            .filter(stored -> stored.hasSameHash(serverPlugin))
-            .map(stored -> new ServerPlugin(key, serverPlugin.getHash(), stored.getJarPath().getFileName().toString(), serverPlugin.isSonarLintSupported()))
-            .orElse(serverPlugin);
-        })
-        .toList();
     } catch (Exception e) {
       LOG.debug(PLUGIN_FETCH_ERROR, connectionId);
-      for (var key : artifactKeys) {
-        findStoredPlugin(key, storedPlugins).map(s -> toResolvedArtifact(s.getJarPath()))
-          .ifPresent(r -> resolved.put(key, r));
-      }
+      resolveFromStorage(artifactKeys, storedPlugins, resolved);
     }
     if (serverAccessible) {
-      storageService.connection(connectionId).plugins().cleanUpUnknownPlugins(expectedServerPlugins);
+      cleanAfterSuccessfulSync(expectedServerPlugins, pendingDownloads);
     }
-    return new LoadResult(resolved);
+    return new LoadResult(resolved, pendingDownloads);
   }
 
-  private ResolvedArtifact resolveFromStorageOrSchedule(ServerPlugin serverPlugin,
-    Map<String, StoredPlugin> storedPlugins, String pluginKey) {
+  private List<ServerPlugin> resolveFromServer(Set<String> artifactKeys, List<ServerPlugin> fetchedPlugins, Map<String, StoredPlugin> storedPlugins,
+    Map<String, ResolvedArtifact> resolved, List<PendingDownload> pendingDownloads) {
+    var serverPluginsByKey = fetchedPlugins.stream().collect(Collectors.toMap(ServerPlugin::getKey, Function.identity()));
+    for (var key : artifactKeys) {
+      var serverPlugin = serverPluginsByKey.get(key);
+      if (serverPlugin == null) {
+        resolveFromStorage(Set.of(key), storedPlugins, resolved);
+        continue;
+      }
+      resolveFetchedPlugin(key, serverPlugin, storedPlugins, resolved, pendingDownloads);
+    }
+    return pluginsExpectedInStorage(artifactKeys, serverPluginsByKey, storedPlugins);
+  }
+
+  private void resolveFetchedPlugin(String key, ServerPlugin serverPlugin, Map<String, StoredPlugin> storedPlugins,
+    Map<String, ResolvedArtifact> resolved, List<PendingDownload> pendingDownloads) {
+    var artifact = resolveArtifact(serverPlugin, storedPlugins, key);
+    resolved.put(key, artifact);
+    if (artifact.state() == ArtifactState.DOWNLOADING) {
+      pendingDownloads.add(new PendingDownload(key, () -> downloader.schedulePluginDownload(connectionId, serverPlugin)));
+    }
+  }
+
+  private static List<ServerPlugin> pluginsExpectedInStorage(Set<String> artifactKeys, Map<String, ServerPlugin> serverPluginsByKey,
+    Map<String, StoredPlugin> storedPlugins) {
+    return artifactKeys.stream()
+      .filter(serverPluginsByKey::containsKey)
+      .map(key -> keepStoredFilenameWhenHashMatches(serverPluginsByKey.get(key), storedPlugins))
+      .toList();
+  }
+
+  private static ServerPlugin keepStoredFilenameWhenHashMatches(ServerPlugin serverPlugin, Map<String, StoredPlugin> storedPlugins) {
+    // If the stored file already has the correct hash but a different filename (e.g. in tests),
+    // use the stored filename so cleanUpUnknownPlugins does not delete it.
+    return findStoredPlugin(serverPlugin.getKey(), storedPlugins)
+      .filter(stored -> stored.hasSameHash(serverPlugin))
+      .map(stored -> serverPlugin.withFilename(stored.getJarPath().getFileName().toString()))
+      .orElse(serverPlugin);
+  }
+
+  private void cleanAfterSuccessfulSync(List<ServerPlugin> expectedServerPlugins, List<PendingDownload> pendingDownloads) {
+    var connection = storageService.connection(connectionId);
+    connection.plugins().cleanUpUnknownPlugins(expectedServerPlugins);
+    if (pendingDownloads.isEmpty()) {
+      connection.staticResources().purgeExcept(connection.plugins().getStoredPlugins());
+    }
+  }
+
+  private void resolveFromStorage(Set<String> artifactKeys, Map<String, StoredPlugin> storedPlugins, Map<String, ResolvedArtifact> resolved) {
+    for (var key : artifactKeys) {
+      findStoredPlugin(key, storedPlugins).map(s -> toResolvedArtifact(s.getJarPath()))
+        .ifPresent(r -> resolved.put(key, r));
+    }
+  }
+
+  private ResolvedArtifact resolveArtifact(ServerPlugin serverPlugin, Map<String, StoredPlugin> storedPlugins, String pluginKey) {
     var stored = findStoredPlugin(pluginKey, storedPlugins);
     if (stored.isPresent() && stored.get().hasSameHash(serverPlugin)) {
       LOG.debug("[SYNC] Code analyzer '{}' is up-to-date. Skip downloading it.", pluginKey);
       return toResolvedArtifact(stored.get().getJarPath());
     }
-    var downloadFuture = downloader.schedulePluginDownload(connectionId, serverPlugin);
-    return new ResolvedArtifact(ArtifactState.DOWNLOADING, null, null, null, downloadFuture);
+    return ResolvedArtifact.downloading(downloader.sourceFor(connectionId));
   }
 
   private static Optional<StoredPlugin> findStoredPlugin(String pluginKey, Map<String, StoredPlugin> storedPlugins) {
@@ -202,7 +239,7 @@ public class ServerPluginSource implements ArtifactSource {
   }
 
   private ResolvedArtifact toResolvedArtifact(Path pluginPath) {
-    return new ResolvedArtifact(ArtifactState.SYNCED, pluginPath, downloader.sourceFor(connectionId), PluginJarUtils.readVersion(pluginPath), null);
+    return new ResolvedArtifact(ArtifactState.SYNCED, pluginPath, downloader.sourceFor(connectionId), PluginJarUtils.readVersion(pluginPath));
   }
 
   private Map<String, StoredPlugin> loadStoredPlugins() {
@@ -225,7 +262,7 @@ public class ServerPluginSource implements ArtifactSource {
   private List<ServerPlugin> storedPluginsAsServerPlugins() {
     return loadStoredPlugins().values().stream()
       .filter(s -> Files.exists(s.getJarPath()))
-      .map(s -> new ServerPlugin(s.getKey(), s.getHash(), s.getJarPath().getFileName().toString(), true))
+      .map(s -> new ServerPlugin(s.getKey(), s.getHash(), s.getJarPath().getFileName().toString(), true, s.getStaticResourceFolder(), s.getStaticResources()))
       .toList();
   }
 }

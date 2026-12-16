@@ -65,6 +65,7 @@ import org.sonarsource.sonarlint.core.commons.storage.adapter.LocalDateAdapter;
 import org.sonarsource.sonarlint.core.commons.storage.adapter.LocalDateTimeAdapter;
 import org.sonarsource.sonarlint.core.commons.storage.adapter.OffsetDateTimeAdapter;
 import org.sonarsource.sonarlint.core.telemetry.TelemetryLocalStorage;
+import org.springframework.context.ConfigurableApplicationContext;
 
 import static java.util.Objects.requireNonNull;
 
@@ -100,6 +101,11 @@ public final class SonarLintTestRpcServer implements SonarLintRpcServer {
   /** The client delegate this backend was started with (e.g. a {@code FakeSonarLintRpcClient} in medium tests). */
   public SonarLintRpcClientDelegate getClient() {
     return client;
+  }
+
+  /** Spring context of the running backend, for tests that need to reach internal beans. */
+  public ConfigurableApplicationContext getApplicationContext() {
+    return serverUsingJava.getInitializedApplicationContext();
   }
 
   @Override
@@ -272,16 +278,25 @@ public final class SonarLintTestRpcServer implements SonarLintRpcServer {
     } catch (Exception e) {
       throw new IllegalStateException(e);
     } finally {
-      try {
-        serverLauncher.close();
-      } catch (Exception e) {
-        e.printStackTrace(System.err);
-      }
-      try {
-        clientLauncher.close();
-      } catch (Exception e) {
-        e.printStackTrace(System.err);
-      }
+      closeTransport();
+    }
+    return CompletableFuture.completedFuture(null);
+  }
+
+  public CompletableFuture<Void> requestShutdown() {
+    return serverUsingRpc.shutdown();
+  }
+
+  public void closeTransport() {
+    try {
+      serverLauncher.close();
+    } catch (Exception e) {
+      e.printStackTrace(System.err);
+    }
+    try {
+      clientLauncher.close();
+    } catch (Exception e) {
+      e.printStackTrace(System.err);
     }
     try {
       this.clientToServerOutputStream.close();
@@ -291,7 +306,6 @@ public final class SonarLintTestRpcServer implements SonarLintRpcServer {
     } catch (Exception e) {
       e.printStackTrace(System.err);
     }
-    return CompletableFuture.completedFuture(null);
   }
 
   public int getEmbeddedServerPort() {

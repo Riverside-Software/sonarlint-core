@@ -59,6 +59,7 @@ import org.sonarsource.sonarlint.core.rpc.protocol.backend.initialize.BackendCap
 import org.sonarsource.sonarlint.core.rpc.protocol.backend.initialize.ClientConstantInfoDto;
 import org.sonarsource.sonarlint.core.rpc.protocol.backend.initialize.HttpConfigurationDto;
 import org.sonarsource.sonarlint.core.rpc.protocol.backend.initialize.InitializeParams;
+import org.sonarsource.sonarlint.core.rpc.protocol.backend.plugin.PluginStatusDto;
 import org.sonarsource.sonarlint.core.rpc.protocol.backend.initialize.JsTsRequirementsDto;
 import org.sonarsource.sonarlint.core.rpc.protocol.backend.initialize.LanguageSpecificRequirements;
 import org.sonarsource.sonarlint.core.rpc.protocol.backend.initialize.SonarCloudAlternativeEnvironmentDto;
@@ -87,6 +88,7 @@ import org.sonarsource.sonarlint.core.rpc.protocol.client.http.X509CertificateDt
 import org.sonarsource.sonarlint.core.rpc.protocol.client.issue.IssueDetailsDto;
 import org.sonarsource.sonarlint.core.rpc.protocol.client.issue.RaisedIssueDto;
 import org.sonarsource.sonarlint.core.rpc.protocol.client.log.LogParams;
+import org.sonarsource.sonarlint.core.rpc.protocol.client.plugin.DidChangePluginStatusesParams;
 import org.sonarsource.sonarlint.core.rpc.protocol.client.message.MessageType;
 import org.sonarsource.sonarlint.core.rpc.protocol.client.message.ShowSoonUnsupportedMessageParams;
 import org.sonarsource.sonarlint.core.rpc.protocol.client.progress.ReportProgressParams;
@@ -251,6 +253,10 @@ public class SonarLintBackendFixture {
       return updateRegionUris(SonarCloudRegion.EU, uris -> uris.withWebSocketUri(webSocketUri));
     }
 
+    public SonarLintBackendBuilder withSonarQubeCloudEuRegionCdnUri(String cdnUri) {
+      return updateRegionUris(SonarCloudRegion.EU, uris -> uris.withCdnUri(cdnUri));
+    }
+
     public SonarLintBackendBuilder withSonarQubeCloudUsRegionUri(String uri) {
       return updateRegionUris(SonarCloudRegion.US, uris -> uris.withUri(uri));
     }
@@ -263,6 +269,10 @@ public class SonarLintBackendFixture {
       return updateRegionUris(SonarCloudRegion.US, uris -> uris.withWebSocketUri(webSocketUri));
     }
 
+    public SonarLintBackendBuilder withSonarQubeCloudUsRegionCdnUri(String cdnUri) {
+      return updateRegionUris(SonarCloudRegion.US, uris -> uris.withCdnUri(cdnUri));
+    }
+
     public SonarLintBackendBuilder withSonarQubeCloudAuRegionUri(String uri) {
       return updateRegionUris(SonarCloudRegion.AU, uris -> uris.withUri(uri));
     }
@@ -273,6 +283,10 @@ public class SonarLintBackendFixture {
 
     public SonarLintBackendBuilder withSonarQubeCloudAuRegionWebSocketUri(URI webSocketUri) {
       return updateRegionUris(SonarCloudRegion.AU, uris -> uris.withWebSocketUri(webSocketUri));
+    }
+
+    public SonarLintBackendBuilder withSonarQubeCloudAuRegionCdnUri(String cdnUri) {
+      return updateRegionUris(SonarCloudRegion.AU, uris -> uris.withCdnUri(cdnUri));
     }
 
     private SonarLintBackendBuilder updateRegionUris(SonarCloudRegion region, UnaryOperator<RegionUris> update) {
@@ -549,7 +563,8 @@ public class SonarLintBackendFixture {
         var alternativeRegions = new EnumMap<SonarCloudRegion, SonarQubeCloudRegionDto>(SonarCloudRegion.class);
         for (var region : SonarCloudRegion.values()) {
           var uris = regionUrisByRegion.getOrDefault(region, RegionUris.EMPTY);
-          alternativeRegions.put(region, new SonarQubeCloudRegionDto(createUriFromString(uris.uri()), createUriFromString(uris.apiUri()), uris.webSocketUri()));
+          alternativeRegions.put(region, new SonarQubeCloudRegionDto(createUriFromString(uris.uri()), createUriFromString(uris.apiUri()), uris.webSocketUri(),
+            createUriFromString(uris.cdnUri())));
         }
         var sonarCloudAlternativeEnvironment = new SonarCloudAlternativeEnvironmentDto(Map.copyOf(alternativeRegions));
 
@@ -584,19 +599,23 @@ public class SonarLintBackendFixture {
       org.apache.commons.io.FileUtils.copyDirectory(snapshotH2.toFile(), storageRoot.resolve("h2").toFile());
     }
 
-    private record RegionUris(@Nullable String uri, @Nullable String apiUri, @Nullable URI webSocketUri) {
-      private static final RegionUris EMPTY = new RegionUris(null, null, null);
+    private record RegionUris(@Nullable String uri, @Nullable String apiUri, @Nullable URI webSocketUri, @Nullable String cdnUri) {
+      private static final RegionUris EMPTY = new RegionUris(null, null, null, null);
 
       private RegionUris withUri(String uri) {
-        return new RegionUris(uri, apiUri, webSocketUri);
+        return new RegionUris(uri, apiUri, webSocketUri, cdnUri);
       }
 
       private RegionUris withApiUri(String apiUri) {
-        return new RegionUris(uri, apiUri, webSocketUri);
+        return new RegionUris(uri, apiUri, webSocketUri, cdnUri);
       }
 
       private RegionUris withWebSocketUri(URI webSocketUri) {
-        return new RegionUris(uri, apiUri, webSocketUri);
+        return new RegionUris(uri, apiUri, webSocketUri, cdnUri);
+      }
+
+      private RegionUris withCdnUri(String cdnUri) {
+        return new RegionUris(uri, apiUri, webSocketUri, cdnUri);
       }
     }
 
@@ -678,6 +697,7 @@ public class SonarLintBackendFixture {
     private final Queue<LogParams> logs = new ConcurrentLinkedQueue<>();
     private final List<DidChangeTaintVulnerabilitiesParams> taintVulnerabilityChanges = new CopyOnWriteArrayList<>();
     private final List<DidChangeDependencyRisksParams> dependencyRiskChanges = new CopyOnWriteArrayList<>();
+    private final List<DidChangePluginStatusesParams> pluginStatusChanges = new CopyOnWriteArrayList<>();
     private final Map<String, String> matchedBranchPerScopeId;
     private final Map<String, Path> baseDirsByConfigScope;
     private final Map<String, Set<String>> fileExclusionsByConfigScope;
@@ -954,6 +974,15 @@ public class SonarLintBackendFixture {
 
     public Queue<ShowSmartNotificationParams> getSmartNotificationsToShow() {
       return smartNotificationsToShow;
+    }
+
+    @Override
+    public void didChangePluginStatuses(String configScopeId, List<PluginStatusDto> pluginStatuses) {
+      pluginStatusChanges.add(new DidChangePluginStatusesParams(configScopeId, pluginStatuses));
+    }
+
+    public List<DidChangePluginStatusesParams> getPluginStatusChanges() {
+      return pluginStatusChanges;
     }
 
     public Queue<LogParams> getLogs() {

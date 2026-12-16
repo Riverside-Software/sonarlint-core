@@ -41,24 +41,63 @@ public class SonarCloudCdnPlugins {
   }
 
   public void getPlugin(String key, String hash, Consumer<InputStream> pluginFileConsumer, SonarLintCancelMonitor cancelMonitor) {
-    var url = buildDownloadUrl(helper.getBaseUrl(), key, hash);
+    download(url(pluginPath(key, hash + ".jar")), key, pluginFileConsumer, cancelMonitor);
+  }
+
+  public void getResource(String key, String staticResourceFolder, String resourcePath, Consumer<InputStream> resourceConsumer, SonarLintCancelMonitor cancelMonitor) {
+    download(url(pluginPath(key, staticResourceFolder + "/" + resourcePath)), key + ":" + resourcePath, resourceConsumer, cancelMonitor);
+  }
+
+  private String url(String path) {
+    var cdnBaseUrl = helper.getCdnBaseUrl();
+    if (cdnBaseUrl != null && !cdnBaseUrl.isBlank()) {
+      return cdnUrl(cdnBaseUrl, path);
+    }
+    return scannerUrl(helper.getBaseUrl(), path);
+  }
+
+  private static String cdnUrl(String cdnBaseUrl, String path) {
+    var base = URI.create(cdnBaseUrl.endsWith("/") ? cdnBaseUrl.substring(0, cdnBaseUrl.length() - 1) : cdnBaseUrl);
+    var host = base.getHost();
+    if (host == null) {
+      throw new IllegalArgumentException("CDN URL must contain a host: " + cdnBaseUrl);
+    }
+    return buildUrl(base, host, base.getPath() + path);
+  }
+
+  private void download(String url, String description, Consumer<InputStream> consumer, SonarLintCancelMonitor cancelMonitor) {
     var start = System.currentTimeMillis();
     try (var response = helper.getAnonymousUrl(url, cancelMonitor)) {
-      pluginFileConsumer.accept(response.bodyAsStream());
+      consumer.accept(response.bodyAsStream());
       var duration = System.currentTimeMillis() - start;
-      LOG.info("Downloaded '{}' in {}ms", key, duration);
+      LOG.info("Downloaded '{}' in {}ms", description, duration);
     }
   }
 
   static String buildDownloadUrl(String baseUrl, String key, String hash) {
+    return scannerUrl(baseUrl, pluginPath(key, hash + ".jar"));
+  }
+
+  static String buildResourceUrl(String baseUrl, String key, String staticResourceFolder, String resourcePath) {
+    return scannerUrl(baseUrl, pluginPath(key, staticResourceFolder + "/" + resourcePath));
+  }
+
+  private static String pluginPath(String key, String versionPath) {
+    return "/plugins/" + key + "/versions/" + versionPath;
+  }
+
+  private static String scannerUrl(String baseUrl, String path) {
     var baseUri = URI.create(baseUrl);
     var host = baseUri.getHost();
     if (host == null) {
       throw new IllegalArgumentException("SonarQube Cloud URL must contain a host: " + baseUrl);
     }
+    return buildUrl(baseUri, "scanner." + host, path);
+  }
+
+  private static String buildUrl(URI baseUri, String host, String path) {
     try {
-      var path = "/plugins/" + key + "/versions/" + hash + ".jar";
-      return new URI(baseUri.getScheme(), null, "scanner." + host, baseUri.getPort(), path, null, null).toASCIIString();
+      return new URI(baseUri.getScheme(), null, host, baseUri.getPort(), path, null, null).toASCIIString();
     } catch (URISyntaxException e) {
       throw new IllegalArgumentException("Unable to build the SonarQube Cloud plugin download URL", e);
     }

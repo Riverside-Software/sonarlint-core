@@ -24,11 +24,14 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.jooq.Configuration;
 import org.jooq.DSLContext;
@@ -50,10 +53,14 @@ import static org.sonarsource.sonarlint.core.commons.storage.model.Tables.SERVER
 
 public class ServerFindingRepository implements ProjectServerIssueStore {
 
+  private static final int MAX_IN_CLAUSE_SIZE = 500;
+
   private final EntityMapper mapper = new EntityMapper();
   private final DSLContext database;
   private final String connectionId;
   private final String sonarProjectKey;
+  // Concurrent merges of the same server key in H2 make one of the transactions fail, so taint writes of a project are serialized
+  private final ReentrantLock taintWriteLock = new ReentrantLock();
 
   public ServerFindingRepository(DSLContext database, String connectionId, String sonarProjectKey) {
     this.database = database;
@@ -80,11 +87,11 @@ public class ServerFindingRepository implements ProjectServerIssueStore {
           .and(SERVER_FINDINGS.SONAR_PROJECT_KEY.eq(sonarProjectKey)))
         .execute();
       batchMergeIssues(branchName, connectionId, sonarProjectKey, trx, issues);
+      upsertBranchMetadata(trx.dsl(), branchName,
+        SERVER_BRANCHES.LAST_ISSUE_SYNC_TS,
+        SERVER_BRANCHES.LAST_ISSUE_ENABLED_LANGS,
+        Instant.now(), enabledLanguages);
     });
-    upsertBranchMetadata(branchName,
-      SERVER_BRANCHES.LAST_ISSUE_SYNC_TS,
-      SERVER_BRANCHES.LAST_ISSUE_ENABLED_LANGS,
-      Instant.now(), enabledLanguages);
   }
 
   @Override
@@ -97,7 +104,7 @@ public class ServerFindingRepository implements ProjectServerIssueStore {
           .and(SERVER_FINDINGS.SONAR_PROJECT_KEY.eq(sonarProjectKey)))
         .execute();
       batchMergeHotspots(branchName, connectionId, sonarProjectKey, trx, serverHotspots);
-      upsertBranchMetadata(branchName,
+      upsertBranchMetadata(trx.dsl(), branchName,
         SERVER_BRANCHES.LAST_HOTSPOT_SYNC_TS,
         SERVER_BRANCHES.LAST_HOTSPOT_ENABLED_LANGS,
         Instant.now(), enabledLanguages);
@@ -145,26 +152,34 @@ public class ServerFindingRepository implements ProjectServerIssueStore {
     });
   }
 
+  /**
+   * H2 limits the number of bind parameters of a single statement, so large IN clauses must be split into chunks.
+   */
+  private static <T> void forEachChunk(Collection<T> values, Consumer<List<T>> action) {
+    var list = List.copyOf(values);
+    for (var from = 0; from < list.size(); from += MAX_IN_CLAUSE_SIZE) {
+      action.accept(list.subList(from, Math.min(from + MAX_IN_CLAUSE_SIZE, list.size())));
+    }
+  }
+
   @Override
   public void mergeIssues(String branchName, List<ServerIssue<?>> issuesToMerge, Set<String> closedIssueKeysToDelete, Instant syncTimestamp, Set<SonarLanguage> enabledLanguages) {
     database.transaction(trx -> {
-      if (!closedIssueKeysToDelete.isEmpty()) {
-        trx.dsl().deleteFrom(SERVER_FINDINGS)
-          .where(SERVER_FINDINGS.BRANCH_NAME.eq(branchName)
-            .and(SERVER_FINDINGS.FINDING_TYPE.eq(ServerFindingType.ISSUE.name()))
-            .and(SERVER_FINDINGS.SERVER_KEY.in(closedIssueKeysToDelete))
-            .and(SERVER_FINDINGS.CONNECTION_ID.eq(connectionId))
-            .and(SERVER_FINDINGS.SONAR_PROJECT_KEY.eq(sonarProjectKey)))
-          .execute();
-      }
+      forEachChunk(closedIssueKeysToDelete, keys -> trx.dsl().deleteFrom(SERVER_FINDINGS)
+        .where(SERVER_FINDINGS.BRANCH_NAME.eq(branchName)
+          .and(SERVER_FINDINGS.FINDING_TYPE.eq(ServerFindingType.ISSUE.name()))
+          .and(SERVER_FINDINGS.SERVER_KEY.in(keys))
+          .and(SERVER_FINDINGS.CONNECTION_ID.eq(connectionId))
+          .and(SERVER_FINDINGS.SONAR_PROJECT_KEY.eq(sonarProjectKey)))
+        .execute());
       var issueIds = issuesToMerge.stream().map(ServerIssue::getId).collect(Collectors.toSet());
-      trx.dsl().deleteFrom(SERVER_FINDINGS)
-        .where(SERVER_FINDINGS.ID.in(issueIds))
+      forEachChunk(issueIds, ids -> trx.dsl().deleteFrom(SERVER_FINDINGS)
+        .where(SERVER_FINDINGS.ID.in(ids))
         .and(SERVER_FINDINGS.CONNECTION_ID.eq(connectionId))
         .and(SERVER_FINDINGS.SONAR_PROJECT_KEY.eq(sonarProjectKey))
-        .execute();
+        .execute());
       batchMergeIssues(branchName, connectionId, sonarProjectKey, trx, issuesToMerge);
-      upsertBranchMetadata(branchName,
+      upsertBranchMetadata(trx.dsl(), branchName,
         SERVER_BRANCHES.LAST_ISSUE_SYNC_TS,
         SERVER_BRANCHES.LAST_ISSUE_ENABLED_LANGS,
         syncTimestamp, enabledLanguages);
@@ -172,41 +187,39 @@ public class ServerFindingRepository implements ProjectServerIssueStore {
   }
 
   @Override
-  public void mergeTaintIssues(String branchName, List<ServerTaintIssue> taintsToMerge, Set<String> closedIssueKeysToDelete, Instant syncTimestamp,
+  public List<ServerTaintIssue> mergeTaintIssues(String branchName, List<ServerTaintIssue> taintsToMerge, Set<String> closedIssueKeysToDelete, Instant syncTimestamp,
     Set<SonarLanguage> enabledLanguages) {
-    database.transaction(trx -> {
-      if (!closedIssueKeysToDelete.isEmpty()) {
-        trx.dsl().deleteFrom(SERVER_FINDINGS)
-          .where(SERVER_FINDINGS.BRANCH_NAME.eq(branchName)
-            .and(SERVER_FINDINGS.FINDING_TYPE.eq(ServerFindingType.TAINT.name()))
-            .and(SERVER_FINDINGS.SERVER_KEY.in(closedIssueKeysToDelete))
-            .and(SERVER_FINDINGS.CONNECTION_ID.eq(connectionId))
-            .and(SERVER_FINDINGS.SONAR_PROJECT_KEY.eq(sonarProjectKey)))
-          .execute();
-      }
-      batchMergeTaints(branchName, connectionId, sonarProjectKey, trx, taintsToMerge);
-      upsertBranchMetadata(branchName,
+    return withTaintWriteLock(() -> database.transactionResult(trx -> {
+      forEachChunk(closedIssueKeysToDelete, keys -> trx.dsl().deleteFrom(SERVER_FINDINGS)
+        .where(SERVER_FINDINGS.BRANCH_NAME.eq(branchName)
+          .and(SERVER_FINDINGS.FINDING_TYPE.eq(ServerFindingType.TAINT.name()))
+          .and(SERVER_FINDINGS.SERVER_KEY.in(keys))
+          .and(SERVER_FINDINGS.CONNECTION_ID.eq(connectionId))
+          .and(SERVER_FINDINGS.SONAR_PROJECT_KEY.eq(sonarProjectKey)))
+        .execute());
+      var mergedTaints = keepStoredIds(trx.dsl(), taintsToMerge);
+      batchMergeTaints(branchName, connectionId, sonarProjectKey, trx, mergedTaints);
+      upsertBranchMetadata(trx.dsl(), branchName,
         SERVER_BRANCHES.LAST_TAINT_SYNC_TS,
         SERVER_BRANCHES.LAST_TAINT_ENABLED_LANGS,
         syncTimestamp, enabledLanguages);
-    });
+      return mergedTaints;
+    }));
   }
 
   @Override
   public void mergeHotspots(String branchName, List<ServerHotspot> hotspotsToMerge, Set<String> closedHotspotKeysToDelete, Instant syncTimestamp,
     Set<SonarLanguage> enabledLanguages) {
     database.transaction(trx -> {
-      if (!closedHotspotKeysToDelete.isEmpty()) {
-        trx.dsl().deleteFrom(SERVER_FINDINGS)
-          .where(SERVER_FINDINGS.BRANCH_NAME.eq(branchName)
-            .and(SERVER_FINDINGS.FINDING_TYPE.eq(ServerFindingType.HOTSPOT.name()))
-            .and(SERVER_FINDINGS.SERVER_KEY.in(closedHotspotKeysToDelete))
-            .and(SERVER_FINDINGS.CONNECTION_ID.eq(connectionId))
-            .and(SERVER_FINDINGS.SONAR_PROJECT_KEY.eq(sonarProjectKey)))
-          .execute();
-      }
+      forEachChunk(closedHotspotKeysToDelete, keys -> trx.dsl().deleteFrom(SERVER_FINDINGS)
+        .where(SERVER_FINDINGS.BRANCH_NAME.eq(branchName)
+          .and(SERVER_FINDINGS.FINDING_TYPE.eq(ServerFindingType.HOTSPOT.name()))
+          .and(SERVER_FINDINGS.SERVER_KEY.in(keys))
+          .and(SERVER_FINDINGS.CONNECTION_ID.eq(connectionId))
+          .and(SERVER_FINDINGS.SONAR_PROJECT_KEY.eq(sonarProjectKey)))
+        .execute());
       batchMergeHotspots(branchName, connectionId, sonarProjectKey, trx, hotspotsToMerge);
-      upsertBranchMetadata(branchName,
+      upsertBranchMetadata(trx.dsl(), branchName,
         SERVER_BRANCHES.LAST_HOTSPOT_SYNC_TS,
         SERVER_BRANCHES.LAST_HOTSPOT_ENABLED_LANGS,
         syncTimestamp, enabledLanguages);
@@ -268,12 +281,12 @@ public class ServerFindingRepository implements ProjectServerIssueStore {
     return ldt.toInstant(ZoneOffset.UTC);
   }
 
-  private void upsertBranchMetadata(String branchName, TableField<ServerBranchesRecord, LocalDateTime> lastSyncField,
+  private void upsertBranchMetadata(DSLContext dsl, String branchName, TableField<ServerBranchesRecord, LocalDateTime> lastSyncField,
     TableField<ServerBranchesRecord, String[]> enabledLanguagesField, Instant syncTimestamp, Set<SonarLanguage> enabledLanguages) {
     var lastSyncTime = LocalDateTime.ofInstant(syncTimestamp, ZoneOffset.UTC);
     var enabledLanguagesAsJson = mapper.serializeLanguages(enabledLanguages);
 
-    database.insertInto(SERVER_BRANCHES, SERVER_BRANCHES.BRANCH_NAME, SERVER_BRANCHES.CONNECTION_ID, SERVER_BRANCHES.SONAR_PROJECT_KEY, lastSyncField, enabledLanguagesField)
+    dsl.insertInto(SERVER_BRANCHES, SERVER_BRANCHES.BRANCH_NAME, SERVER_BRANCHES.CONNECTION_ID, SERVER_BRANCHES.SONAR_PROJECT_KEY, lastSyncField, enabledLanguagesField)
       .values(branchName, connectionId, sonarProjectKey, lastSyncTime, enabledLanguagesAsJson)
       .onDuplicateKeyUpdate()
       .set(lastSyncField, lastSyncTime)
@@ -310,7 +323,7 @@ public class ServerFindingRepository implements ProjectServerIssueStore {
 
   @Override
   public void replaceAllTaintsOfBranch(String branchName, List<ServerTaintIssue> taintIssues, Set<SonarLanguage> enabledLanguages) {
-    database.transaction(trx -> {
+    withTaintWriteLock(() -> database.transaction(trx -> {
       trx.dsl().deleteFrom(SERVER_FINDINGS)
         .where(SERVER_FINDINGS.BRANCH_NAME.eq(branchName)
           .and(SERVER_FINDINGS.FINDING_TYPE.eq(ServerFindingType.TAINT.name()))
@@ -318,11 +331,11 @@ public class ServerFindingRepository implements ProjectServerIssueStore {
           .and(SERVER_FINDINGS.SONAR_PROJECT_KEY.eq(sonarProjectKey)))
         .execute();
       batchMergeTaints(branchName, connectionId, sonarProjectKey, trx, taintIssues);
-      upsertBranchMetadata(branchName,
+      upsertBranchMetadata(trx.dsl(), branchName,
         SERVER_BRANCHES.LAST_TAINT_SYNC_TS,
         SERVER_BRANCHES.LAST_TAINT_ENABLED_LANGS,
         Instant.now(), enabledLanguages);
-    });
+    }));
   }
 
   @Override
@@ -400,6 +413,10 @@ public class ServerFindingRepository implements ProjectServerIssueStore {
 
   @Override
   public Optional<ServerFinding> updateIssueResolutionStatus(String issueKey, boolean isTaintIssue, boolean isResolved) {
+    return isTaintIssue ? withTaintWriteLock(() -> doUpdateIssueResolutionStatus(issueKey, true, isResolved)) : doUpdateIssueResolutionStatus(issueKey, false, isResolved);
+  }
+
+  private Optional<ServerFinding> doUpdateIssueResolutionStatus(String issueKey, boolean isTaintIssue, boolean isResolved) {
     var type = isTaintIssue ? ServerFindingType.TAINT.name() : ServerFindingType.ISSUE.name();
     database.update(SERVER_FINDINGS)
       .set(SERVER_FINDINGS.RESOLVED, isResolved)
@@ -418,6 +435,10 @@ public class ServerFindingRepository implements ProjectServerIssueStore {
 
   @Override
   public Optional<ServerTaintIssue> updateTaintIssueBySonarServerKey(String sonarServerKey, Consumer<ServerTaintIssue> taintIssueUpdater) {
+    return withTaintWriteLock(() -> doUpdateTaintIssueBySonarServerKey(sonarServerKey, taintIssueUpdater));
+  }
+
+  private Optional<ServerTaintIssue> doUpdateTaintIssueBySonarServerKey(String sonarServerKey, Consumer<ServerTaintIssue> taintIssueUpdater) {
     var rec = database.selectFrom(SERVER_FINDINGS)
       .where(SERVER_FINDINGS.SERVER_KEY.eq(sonarServerKey)
         .and(SERVER_FINDINGS.FINDING_TYPE.eq(ServerFindingType.TAINT.name())))
@@ -438,8 +459,59 @@ public class ServerFindingRepository implements ProjectServerIssueStore {
   }
 
   @Override
-  public void insert(String branchName, ServerTaintIssue taintIssue) {
-    database.transaction(trx -> batchMergeTaints(branchName, connectionId, sonarProjectKey, trx, List.of(taintIssue)));
+  public ServerTaintIssue insert(String branchName, ServerTaintIssue taintIssue) {
+    return withTaintWriteLock(() -> {
+      var existing = database.selectFrom(SERVER_FINDINGS)
+        .where(SERVER_FINDINGS.SERVER_KEY.eq(taintIssue.getSonarServerKey())
+          .and(SERVER_FINDINGS.FINDING_TYPE.eq(ServerFindingType.TAINT.name()))
+          .and(SERVER_FINDINGS.CONNECTION_ID.eq(connectionId))
+          .and(SERVER_FINDINGS.SONAR_PROJECT_KEY.eq(sonarProjectKey)))
+        .fetchOne();
+      if (existing != null) {
+        // already known (e.g. brought by a concurrent refresh): keep it, and its local ID
+        return mapper.adaptTaint(existing);
+      }
+      database.transaction(trx -> batchMergeTaints(branchName, connectionId, sonarProjectKey, trx, List.of(taintIssue)));
+      return taintIssue;
+    });
+  }
+
+  /**
+   * Merging matches on the server key, so an issue that is already stored must be merged with its own local ID, otherwise its ID would be overwritten.
+   */
+  private List<ServerTaintIssue> keepStoredIds(DSLContext dsl, List<ServerTaintIssue> taints) {
+    var storedIdsByKey = new HashMap<String, UUID>();
+    forEachChunk(taints.stream().map(ServerTaintIssue::getSonarServerKey).collect(Collectors.toSet()),
+      keys -> dsl.select(SERVER_FINDINGS.SERVER_KEY, SERVER_FINDINGS.ID)
+        .from(SERVER_FINDINGS)
+        .where(SERVER_FINDINGS.SERVER_KEY.in(keys)
+          .and(SERVER_FINDINGS.FINDING_TYPE.eq(ServerFindingType.TAINT.name()))
+          .and(SERVER_FINDINGS.CONNECTION_ID.eq(connectionId))
+          .and(SERVER_FINDINGS.SONAR_PROJECT_KEY.eq(sonarProjectKey)))
+        .fetch()
+        .forEach(rec -> storedIdsByKey.put(rec.value1(), rec.value2())));
+    return taints.stream()
+      .map(taint -> {
+        var storedId = storedIdsByKey.get(taint.getSonarServerKey());
+        return storedId == null || storedId.equals(taint.getId()) ? taint : taint.withId(storedId);
+      })
+      .toList();
+  }
+
+  private void withTaintWriteLock(Runnable write) {
+    withTaintWriteLock(() -> {
+      write.run();
+      return null;
+    });
+  }
+
+  private <T> T withTaintWriteLock(Supplier<T> write) {
+    taintWriteLock.lock();
+    try {
+      return write.get();
+    } finally {
+      taintWriteLock.unlock();
+    }
   }
 
   @Override
@@ -449,6 +521,10 @@ public class ServerFindingRepository implements ProjectServerIssueStore {
 
   @Override
   public Optional<UUID> deleteTaintIssueBySonarServerKey(String sonarServerKeyToDelete) {
+    return withTaintWriteLock(() -> doDeleteTaintIssueBySonarServerKey(sonarServerKeyToDelete));
+  }
+
+  private Optional<UUID> doDeleteTaintIssueBySonarServerKey(String sonarServerKeyToDelete) {
     var rec = database.select(SERVER_FINDINGS.ID)
       .from(SERVER_FINDINGS)
       .where(SERVER_FINDINGS.SERVER_KEY.eq(sonarServerKeyToDelete)

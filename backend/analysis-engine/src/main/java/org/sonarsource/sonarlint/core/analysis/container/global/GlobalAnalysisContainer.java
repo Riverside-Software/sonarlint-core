@@ -21,9 +21,12 @@ package org.sonarsource.sonarlint.core.analysis.container.global;
 
 import java.time.Clock;
 import org.sonar.api.SonarQubeVersion;
+import org.sonar.api.scanner.ResourceFetcher;
 import org.sonar.api.utils.System2;
 import org.sonar.api.utils.UriReader;
 import org.sonarsource.sonarlint.core.analysis.api.AnalysisSchedulerConfiguration;
+import org.sonarsource.sonarlint.core.analysis.sonarapi.DefaultResourceFetcher;
+import org.sonarsource.sonarlint.core.analysis.sonarapi.SonarLintHostPlatform;
 import org.sonarsource.sonarlint.core.commons.log.SonarLintLogger;
 import org.sonarsource.sonarlint.core.plugin.commons.ApiVersions;
 import org.sonarsource.sonarlint.core.plugin.commons.LoadedPlugins;
@@ -60,7 +63,9 @@ public class GlobalAnalysisContainer extends SpringComponentContainer {
       new GlobalTempFolderProvider(),
       UriReader.class,
       Clock.systemDefaultZone(),
-      System2.INSTANCE);
+      System2.INSTANCE,
+      SonarLintHostPlatform.class,
+      resourceFetcher());
   }
 
   @Override
@@ -86,6 +91,11 @@ public class GlobalAnalysisContainer extends SpringComponentContainer {
       super.stopComponents();
     }
     return this;
+  }
+
+  private ResourceFetcher resourceFetcher() {
+    var configured = analysisGlobalConfig.getResourceFetcher();
+    return configured != null ? configured : new DefaultResourceFetcher();
   }
 
   private void declarePluginProperties() {

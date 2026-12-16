@@ -19,14 +19,23 @@
  */
 package org.sonarsource.sonarlint.core.serverconnection.storage;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
+import org.sonarsource.sonarlint.core.commons.log.SonarLintLogTester;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 
 class PluginsStorageTests {
+
+  @RegisterExtension
+  private static final SonarLintLogTester logTester = new SonarLintLogTester();
 
   @TempDir
   Path storageRoot;
@@ -40,6 +49,17 @@ class PluginsStorageTests {
   @Test
   void should_consider_storage_invalid_if_file_doesnt_exist() {
     assertFalse(underTest.isValid());
+  }
+
+  @Test
+  void cleanup_leaves_cached_resources_beside_the_plugins_directory() throws IOException {
+    var cached = storageRoot.resolve("resources").resolve("abc").resolve("native-tool");
+    Files.createDirectories(cached.getParent());
+    Files.writeString(cached, "cached");
+
+    underTest.cleanUpUnknownPlugins(List.of());
+
+    assertThat(cached).hasContent("cached");
   }
 
 }
